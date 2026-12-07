@@ -635,6 +635,9 @@ var journal_open := false
 var minimap_panel: Control
 var minimap_marker: Panel
 
+const WARDEN_POSTS := [Vector2(630, 690), Vector2(1040, 350), Vector2(1560, 340)]
+const WARDEN_RUMORS := ["北西の森、古い物資箱の南東", "北西の森、野営地の真北", "北の森、物資箱の北西"]
+var echo_until := [-1.0, -1.0]
 const RELIC = preload("res://scripts/rift_relic.gd")
 var relic_art := RELIC.new()
 var relic_stage := "ready"
@@ -1255,6 +1258,8 @@ func coop_guest_receive_hit(raw_damage: float, origin_pos: Vector2, attacker: Di
 	var guarded := coop_guest_guard and (incoming.length_squared() < 0.01 or facing.dot(incoming.normalized()) >= cos(GUARD_HALF_ANGLE))
 	if guarded and coop_guest_guard_parry_clock > 0.0:
 		coop_guest_guard_parry_clock = 0.0
+		if coop_guest_equipped.get("unique", "") == "echo_sword":
+			echo_until[1] = elapsed + 3.0
 		emit_impact_sparks(coop_guest_pos + facing * 47.0, Color("ffe6a1"), 30, 320.0)
 		emit_impact_ring(coop_guest_pos + facing * 47.0, Color("fff0a6"), 68.0, 0.34, 6.0)
 		play_sound(AUDIO_PARRY, -8.0)
@@ -1582,7 +1587,7 @@ func coop_guest_attack() -> void:
 	skill_buff_clock = coop_guest_skill_buff_clock
 	heal_spell_clock = coop_guest_heal_spell_clock
 	fire_clock = 0.0
-	attack()
+	attack(true)
 	coop_guest_fire_clock = maxf(0.1, fire_clock)
 	coop_guest_equipped = equipped.duplicate(true)
 	coop_guest_hp = hp
@@ -3436,6 +3441,8 @@ func receive_enemy_hit(raw_damage: float, origin_pos: Vector2, status_name: Stri
 		guard_parry_clock = 0.0 # one parry per right-click press
 		parry_flash_clock = 0.46
 		successful_parries += 1
+		if equipped.get("unique", "") == "echo_sword":
+			echo_until[0] = elapsed + 3.0
 		trigger_camera_shake(0.25, 12.0)
 		var parry_pos: Vector2 = player + Vector2.RIGHT.rotated(aim_angle) * 47.0
 		burst(parry_pos, Color("fff2aa"), 30)
@@ -4513,7 +4520,7 @@ func apply_player_status(kind: String) -> void:
 			show_status("火傷！ 継続ダメージに注意！", Color("ffad82"))
 
 
-func attack() -> void:
+func attack(guest: bool = false) -> void:
 	if expedition_active:
 		raise_expedition_noise(player, EXTRACTION_RULES.NOISE_SHOT_RADIUS, "attack")
 	var kind: int = int(equipped["kind"])
@@ -4536,6 +4543,10 @@ func attack() -> void:
 			launch_projectile(aim_angle, 740.0, 5.3 * power, 5.0, 2, Color("8be2c1"), "arrow")
 			play_sound(AUDIO_BOW, -13.0)
 		2: # Sword: longer reach and faster recovery, useful against bosses.
+			if equipped.get("unique", "") == "echo_sword" and echo_until[int(guest)] > elapsed:
+				echo_until[int(guest)] = -1.0
+				launch_projectile(aim_angle, 620.0, 7.0 * power, 14.0, 3, Color("85ffe2"), "echo")
+				play_sound(AUDIO_EPIC, -18.0)
 			fire_clock = 0.34 / speed
 			melee_hit(110.0, 0.95, 5.2 * power, 21.0)
 			burst(player + Vector2.RIGHT.rotated(aim_angle) * 75.0, Color("e5f7ff"), 11)
@@ -4767,6 +4778,9 @@ func update_enemies(delta: float) -> void:
 		enemy["touch"] = maxf(0.0, float(enemy["touch"]) - delta)
 		enemy["charge_cd"] = maxf(0.0, float(enemy["charge_cd"]) - delta)
 		enemy["hurt"] = maxf(0.0, float(enemy["hurt"]) - delta)
+		if enemy.get("kind", "") == "forest_warden":
+			update_warden(enemy, target_pos, target_guest, delta * movement_multiplier)
+			continue
 		if boss:
 			enemy["orb_cd"] = maxf(0.0, float(enemy["orb_cd"]) - delta)
 			# Close to melee range instead of camping far away firing projectiles.
@@ -4884,6 +4898,30 @@ func update_enemies(delta: float) -> void:
 				if hp <= 0.0:
 					return
 			enemy["touch"] = maxf(float(enemy["touch"]), 1.2 if elite else 0.76)
+
+func update_warden(enemy: Dictionary, target: Vector2, guest: bool, delta: float) -> void:
+	var pos: Vector2 = enemy["pos"]
+	var offset := target - pos
+	enemy["walk"] += delta * 5.0
+	if enemy["windup"] > 0.0:
+		enemy["windup"] = maxf(0, enemy["windup"] - delta)
+		if enemy["windup"] == 0.0:
+			var facing: Vector2 = enemy["charge_dir"]
+			emit_impact_sparks(pos + facing * 55.0, Color("91ffdb"), 18, 200)
+			if not is_in_safe_camp(target) and offset.length() <= 105 and facing.dot(offset.normalized()) >= 0.65:
+				if guest:
+					coop_guest_receive_hit(17.0, pos, enemy)
+				elif not is_player_airborne():
+					receive_enemy_hit(17.0, pos, "", enemy)
+			enemy["charge_cd"] = 1.05
+		return
+	if enemy["charge_cd"] > 0.0:
+		return
+	if offset.length() <= 100 and not is_in_safe_camp(target):
+		enemy["windup"] = 0.75
+		enemy["charge_dir"] = offset.normalized() if offset.length_squared() > 0.01 else Vector2.RIGHT
+	else:
+		enemy["pos"] = keep_enemy_out_of_camp(pos + offset.normalized() * 95.0 * delta)
 
 func update_projectiles(delta: float) -> void:
 	for i in range(projectiles.size() - 1, -1, -1):
@@ -5008,6 +5046,11 @@ func cleanup_defeated_enemies() -> void:
 		if corpses.size() > 55:
 			corpses.remove_at(0)
 		burst(death_spot, Color("a1cbff") if elite else Color("ff7c9b"), 24 if elite else 12)
+		if enemy.get("kind", "") == "forest_warden":
+			var sword := {"type": "weapon", "kind": 2, "unique": "echo_sword", "name": "残響の剣", "rarity": 2, "trait": -1, "bonus": 1.15, "condition": 100.0, "pos": death_spot, "phase": 0.0, "life": 180.0}
+			drops.append(sword)
+			celebrate_loot(death_spot, 2, "残響の剣")
+			show_status("森の番人を撃破！ [E]で残響の剣を拾い、バッグから装備", Color("95ffdc"))
 		if bool(enemy.get("vault_guard", false)) and expedition_active and not vault_boss_defeated:
 			vault_boss_defeated = true
 			coins += 250
@@ -5201,6 +5244,8 @@ func to_inventory_item(drop: Dictionary) -> Dictionary:
 	var item: Dictionary = {"type": str(drop["type"]), "rarity": int(drop["rarity"]), "name": str(drop["name"])}
 	if str(drop["type"]) == "weapon":
 		item["kind"] = int(drop["kind"])
+		if drop.get("unique", "") == "echo_sword":
+			item["unique"] = "echo_sword"
 		item["trait"] = int(drop.get("trait", -1))
 		item["bonus"] = float(drop.get("bonus", 1.0))
 		item["condition"] = float(drop.get("condition", 100.0))
@@ -5216,6 +5261,8 @@ func item_description(item: Dictionary) -> String:
 	var rarity := str(RARITIES[int(item["rarity"])])
 	if str(item["type"]) == "armor":
 		return "%s  [防御+%d]  (%s)" % [item["name"], int(item["defense"]), rarity]
+	if item.get("unique", "") == "echo_sword":
+		return "残響の剣 [耐久%d%%]　パリィ後3秒以内の攻撃で飛ぶ斬撃" % roundi(float(item.get("condition", 100)))
 	return "%s [耐久%d%%/倍率x%.2f] (%s)" % [item["name"], roundi(float(item.get("condition", 100.0))), float(item.get("bonus", 1.0)), rarity]
 
 # Long item names must not be cut off: shrink the font until the text fits next to the icon
@@ -6396,6 +6443,11 @@ func start_sortie() -> void:
 	for position in [Vector2(3210, 765), Vector2(2850, 1860)]:
 		spawn_brute(position)
 		enemies[enemies.size() - 1]["patrol_center"] = position
+	var post := rng.randi_range(0, WARDEN_POSTS.size() - 1)
+	spawn_brute(WARDEN_POSTS[post])
+	var warden: Dictionary = enemies.back()
+	warden.merge({"kind": "forest_warden", "patrol_center": WARDEN_POSTS[post], "target_ally": false, "hp": 70.0, "max_hp": 70.0}, true)
+	echo_until = [-1.0, -1.0]
 	# Fixed, high-threat guardian. It is not part of the random enemy pool.
 	spawn_reaper(EXTRACTION_RULES.VAULT_GUARD_POSITION)
 	var vault_guard: Dictionary = enemies[enemies.size() - 1]
@@ -6405,7 +6457,7 @@ func start_sortie() -> void:
 	vault_guard["speed"] = 128.0
 	vault_guard["patrol_center"] = EXTRACTION_RULES.VAULT_GUARD_POSITION
 	hub_sortie_button.hide()
-	show_status("探索へ出撃！ [E]でコンテナを調査。脱出地点で戦利品を持ち帰ろう", Color("ffd78f"))
+	show_status("森の噂：%sに剣を持った番人がいる" % WARDEN_RUMORS[post], Color("ffd78f"))
 	play_sound(AUDIO_HEAVY, -20.0)
 
 # An exploration run stays live until the player dies or actively extracts.
@@ -6833,6 +6885,8 @@ func apply_status_damage(amount: float, color: Color) -> void:
 func update_hud() -> void:
 	var current_rarity: int = int(equipped["rarity"])
 	hud.text = "%s / %s  LV%d  討伐%d  防御%d  バッグ%d/5  |  %s" % [character_name, CLASS_NAMES[class_id], level, kills, total_defense(), BAG_CAPACITY - count_empty_bag_slots(), str(equipped["name"])]
+	if equipped.get("unique", "") == "echo_sword" and echo_until[0] > elapsed and not coop.is_guest():
+		hud.text += "　残響発動可！"
 	hud.add_theme_color_override("font_color", RARITY_COLORS[current_rarity] if state == "playing" else Color("eaf6ff"))
 	equipped_icon.texture = item_icon(equipped)
 	equipped_icon.tooltip_text = "装備中: %s (%s) | 耐久%d%%" % [str(equipped["name"]), RARITIES[current_rarity], roundi(float(equipped.get("condition", 100.0)))]
@@ -6855,7 +6909,7 @@ func update_hud() -> void:
 		if expedition_noise_clock > 0.0:
 			phase_label.text += " | 警戒！"
 	elif phase == "hub":
-		phase_label.text = "安全区域  |  [G] 探索へ出撃"
+		phase_label.text = "安全区域  |  [G] 出撃　噂：北の森の番人は残響の剣を持つ"
 	elif phase == "all_in":
 		phase_label.text = "出撃 / 生還  |  WAVE %d CLEAR" % wave
 	elif phase == "prep":
@@ -6954,6 +7008,16 @@ func draw_brute(enemy: Dictionary) -> void:
 	draw_rect(Rect2(pos + Vector2(-28, -52), Vector2(56.0 * maxf(0.0, float(enemy["hp"]) / float(enemy["max_hp"])), 6)), Color("bf83ff"))
 	# Label only for elite, makes its danger recognizable even at a distance.
 	var font: Font = ui_font
+	if enemy.get("kind", "") == "forest_warden":
+		var blade := Vector2.UP if enemy["windup"] > 0 else Vector2(0.8, -0.5)
+		var grip := pos + Vector2(20, -16)
+		draw_line(grip, grip + blade * 40, Color("acffe0"), 6, true)
+		draw_line(grip - blade.orthogonal() * 7, grip + blade.orthogonal() * 7, Color("eec783"), 4)
+		if enemy["windup"] > 0:
+			var bearing: float = (enemy["charge_dir"] as Vector2).angle()
+			draw_arc(pos, 105, bearing - acos(0.65), bearing + acos(0.65), 28, Color("ffd18e"), 3, true)
+		draw_string(font, pos + Vector2(-35, -57), "森の番人", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color("98ffcb"))
+		return
 	draw_string(font, pos + Vector2(-25, -57), "BRUTE", HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color("eadbff"))
 
 func draw_reaper(enemy: Dictionary) -> void:
@@ -7723,7 +7787,11 @@ func _draw() -> void:
 	for bullet in projectiles:
 		var pos: Vector2 = bullet["pos"]
 		var c: Color = bullet["tint"]
-		if bullet["kind"] == "kunai":
+		if bullet["kind"] == "echo":
+			var angle: float = (bullet["vel"] as Vector2).angle()
+			draw_arc(pos, 21, angle - 1.2, angle + 1.2, 16, c, 5, true)
+			draw_arc(pos, 16, angle - 1.1, angle + 1.1, 16, Color.WHITE, 2, true)
+		elif bullet["kind"] == "kunai":
 			var direction: Vector2 = (bullet["vel"] as Vector2).normalized()
 			draw_line(pos - direction * 13.0, pos + direction * 9.0, Color("a49ad2"), 4.0)
 			draw_colored_polygon(PackedVector2Array([pos + direction * 15.0, pos + direction.rotated(2.4) * 8.0, pos + direction.rotated(-2.4) * 8.0]), Color("e9e0ff"))
