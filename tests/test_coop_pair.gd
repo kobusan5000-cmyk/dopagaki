@@ -18,8 +18,14 @@ func _run() -> void:
 		await create_timer(2.0).timeout
 		_check(int(scene.get("coop").peer_id) > 1, "Host detected a guest over loopback UDP")
 		scene.call("start_sortie")
+		scene.player = scene.RELIC.SITE
+		scene.coop_guest_pos = scene.RELIC.SITE + Vector2(48, 0)
+		scene.relic_action(false, 2)
 		_check(bool(scene.get("expedition_active")), "Host launched expedition")
-		await create_timer(2.1).timeout
+		var deadline := Time.get_ticks_msec() + 5000
+		while scene.relic_stage != "duel" and Time.get_ticks_msec() < deadline:
+			await process_frame
+		_check(scene.relic_stage == "duel", "Host accepted guest duel vote")
 		_check(int(scene.get("coop").peer_id) > 1, "Guest remains connected for world sync")
 		# The client exits after its checks, so do not require it to remain
 		# connected at the end of this extra window.
@@ -36,6 +42,13 @@ func _run() -> void:
 		_check((scene.get("enemies") as Array).size() > 0, "Guest received enemies from host")
 		_check(str(scene.get("coop_remote_host_name")) == "Ookami", "Host identity replicated")
 		_check(str(scene.get("phase")) == "combat", "Guest has entered the combat phase")
+		_check(scene.relic_votes[0], "Host duel invitation replicated")
+		var vote := InputEventKey.new()
+		vote.keycode = KEY_PERIOD
+		vote.pressed = true
+		scene.call("_unhandled_key_input", vote)
+		await create_timer(0.45).timeout
+		_check(scene.relic_stage == "duel", "Both clients entered the same lunar crystal duel")
 		# Reproduce the reported regression: the friend presses E inside the
 		# physical safe camp after the host launched a sortie.
 		var e := InputEventKey.new()
