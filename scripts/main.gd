@@ -635,7 +635,17 @@ var journal_open := false
 var minimap_panel: Control
 var minimap_marker: Panel
 
+const RELIC = preload("res://scripts/rift_relic.gd")
+var relic_art := RELIC.new()
+var relic_stage := "ready"
+var relic_clock := 0.0
+var relic_votes := [false, false]
+var relic_score := [0, 0]
+var relic_cooldown := [0.0, 0.0]
+
 func _ready() -> void:
+	add_child(relic_art)
+	relic_art.hide()
 	star_duo_art = STAR_DUO_SOURCE.build_texture()
 	rng.randomize()
 	for i in range(12):
@@ -895,6 +905,9 @@ func _on_coop_guest_action(action: String, value: int) -> void:
 		show_status("仲間が牢屋から拠点へ復帰", Color("a9f4ca"))
 		return
 	if coop_guest_hp <= 0.0 or coop_guest_jailed:
+		return
+	if action == "relic":
+		relic_action(true, value)
 		return
 	if action == "jump":
 		if coop_guest_jump_cooldown <= 0.0 and not coop_guest_guard:
@@ -1246,6 +1259,8 @@ func coop_guest_receive_hit(raw_damage: float, origin_pos: Vector2, attacker: Di
 		emit_impact_ring(coop_guest_pos + facing * 47.0, Color("fff0a6"), 68.0, 0.34, 6.0)
 		play_sound(AUDIO_PARRY, -8.0)
 		coop_emit_fx("parry", coop_guest_pos)
+		if expedition_active and relic_stage == "charging" and coop_guest_pos.distance_to(RELIC.SITE) <= RELIC.RADIUS:
+			relic_shockwave(coop_guest_pos, 14.0, 110.0)
 		if not attacker.is_empty() and float(attacker.get("hp", 0.0)) > 0.0:
 			attacker["stun"] = maxf(float(attacker.get("stun", 0.0)), 0.75)
 			attacker["touch"] = maxf(float(attacker.get("touch", 0.0)), 1.0)
@@ -1465,6 +1480,7 @@ func coop_guest_tick(delta: float) -> void:
 			"guest_equipped": coop_guest_equipped, "guest_armor": coop_guest_armor,
 			"guest_jump": coop_guest_jump_clock, "guest_guard": coop_guest_guard,
 			"guest_downed": coop_guest_downed_clock, "guest_jailed": coop_guest_jailed,
+			"relic_stage": relic_stage, "relic_clock": relic_clock, "relic_votes": relic_votes, "relic_score": relic_score,
 			"fx_events": coop_fx_events, "fx_serial": coop_fx_serial,
 			"guest_seeds": coop_guest_seeds, "guest_melon_seeds": coop_guest_melon_seeds,
 			"guest_watermelon_seeds": coop_guest_watermelon_seeds,
@@ -1623,6 +1639,8 @@ func coop_apply_fx(data: Dictionary) -> void:
 				emit_impact_sparks(pos, Color("ffe6a1"), 30, 300.0)
 				emit_impact_ring(pos, Color("fff0a6"), 68.0, 0.34, 5.0)
 				play_sound(AUDIO_PARRY, -8.0)
+			"rift":
+				relic_pulse(pos, true)
 			"revive":
 				burst(pos, Color("a9f4ca"), 30)
 				emit_impact_ring(pos, Color("a9f4ca"), 65.0, 0.40, 4.0)
@@ -1702,6 +1720,10 @@ func coop_client_tick(delta: float) -> void:
 func _on_coop_snapshot(data: Dictionary) -> void:
 	if not coop.is_guest():
 		return
+	relic_stage = str(data.get("relic_stage", "ready"))
+	relic_clock = float(data.get("relic_clock", 0.0))
+	relic_votes = data.get("relic_votes", [false, false])
+	relic_score = data.get("relic_score", [0, 0])
 	coop_apply_fx(data)
 	coop_remote_host_pos = data.get("host_pos", coop_remote_host_pos)
 	coop_host_downed_clock = float(data.get("host_downed", 0.0))
@@ -3421,6 +3443,8 @@ func receive_enemy_hit(raw_damage: float, origin_pos: Vector2, status_name: Stri
 		emit_impact_ring(parry_pos, Color("fff0a6"), 68.0, 0.34, 6.0)
 		play_sound(AUDIO_PARRY, -8.0, 1.0)
 		coop_emit_fx("parry", player)
+		if expedition_active and relic_stage == "charging" and player.distance_to(RELIC.SITE) <= RELIC.RADIUS:
+			relic_shockwave(player, 14.0, 110.0)
 		show_status("JUST PARRY! 完全防御  ×%d" % successful_parries, Color("fff2a6"))
 		if not attacker.is_empty() and float(attacker.get("hp", 0.0)) > 0.0:
 			var impact_direction: Vector2 = (attacker["pos"] as Vector2) - player
@@ -3520,6 +3544,14 @@ func _input(event: InputEvent) -> void:
 func _unhandled_key_input(event: InputEvent) -> void:
 	if not (event is InputEventKey) or not event.pressed or event.echo:
 		return
+	if state == "playing" and expedition_active and player.distance_to(RELIC.SITE) <= RELIC.RADIUS and event.keycode in [KEY_U, KEY_COMMA, KEY_PERIOD]:
+		if not (inventory_open or cooking_open or slot_open or merchant_open or rabbit_menu_open or upgrade_open or controls_open or stash_open or craft_open or journal_open):
+			var action := [KEY_U, KEY_COMMA, KEY_PERIOD].find(event.keycode)
+			if coop.is_guest():
+				coop.send_guest_action("relic", action)
+			else:
+				relic_action(false, action)
+			return
 	if event.keycode == KEY_M:
 		muted = not muted
 		if bgm_player != null:
@@ -3835,6 +3867,7 @@ func update_countdown() -> void:
 
 
 func _process(delta: float) -> void:
+	relic_art.visible = expedition_active and state == "playing" and relic_stage != "spent"
 	if coop != null and coop.is_guest():
 		coop_client_tick(delta)
 		return
@@ -3938,6 +3971,7 @@ func _process(delta: float) -> void:
 	if phase == "combat":
 		combat_elapsed += delta
 		if expedition_active:
+			tick_relic(delta)
 			update_expedition(delta)
 		else:
 			spawn_clock -= delta
@@ -6317,6 +6351,10 @@ func start_sortie() -> void:
 		show_status("メニューを閉じてから出撃してね", Color("ffe6b3"))
 		return
 	# Keep the starter camp and gear equipped. Waves no longer gate exploration.
+	relic_stage = "ready"
+	relic_votes = [false, false]
+	relic_score = [0, 0]
+	relic_cooldown = [0.0, 0.0]
 	expedition_active = true
 	phase = "combat"
 	wave = 3  # World danger tier: unlocks the full early enemy variety.
@@ -6627,9 +6665,110 @@ func interact_expedition_site() -> bool:
 		return true
 	return false
 
+func relic_actor_near(guest: bool) -> bool:
+	if guest:
+		return coop.is_host() and coop.peer_id > 1 and coop_guest_hp > 0 and coop_guest_downed_clock <= 0 and not coop_guest_jailed and coop_guest_pos.distance_to(RELIC.SITE) <= RELIC.RADIUS
+	return hp > 0 and coop_host_downed_clock <= 0 and not coop_host_jailed and player.distance_to(RELIC.SITE) <= RELIC.RADIUS
+
+func relic_action(guest: bool, action: int) -> void:
+	if state != "playing" or phase != "combat" or not expedition_active or relic_stage == "spent" or not relic_actor_near(guest):
+		return
+	var i := int(guest)
+	if relic_stage == "duel":
+		if action != 0 or relic_cooldown[i] > 0.0 or not relic_actor_near(not guest):
+			return
+		var origin := coop_guest_pos if guest else player
+		var offset := (player if guest else coop_guest_pos) - origin
+		var facing := Vector2.RIGHT.rotated(coop_guest_aim if guest else aim_angle)
+		relic_cooldown[i] = 0.8
+		relic_pulse(origin, false)
+		if offset.length() <= 100 and (offset.length() < 1 or facing.dot(offset.normalized()) >= 0.60):
+			relic_score[i] += 1
+			if relic_score[i] >= 3:
+				relic_award(guest, 60)
+				relic_stage = "spent"
+		return
+	if relic_stage == "charging":
+		return
+	match action:
+		0:
+			var reward := 60 if relic_stage == "charged" else 20
+			for actor in [false, true]:
+				if relic_actor_near(actor):
+					relic_award(actor, reward)
+			relic_stage = "spent"
+		1:
+			if relic_stage == "ready":
+				relic_stage = "charging"
+				relic_clock = 8.0
+				call_extraction_reinforcements(RELIC.SITE)
+		2:
+			if relic_stage == "ready" and relic_actor_near(not guest):
+				relic_votes[i] = not relic_votes[i]
+				if relic_votes[0] and relic_votes[1]:
+					relic_stage = "duel"
+					relic_score = [0, 0]
+
+func relic_award(guest: bool, amount: int) -> void:
+	if guest:
+		coop_guest_coins += amount
+	else:
+		coins += amount
+	relic_pulse(coop_guest_pos if guest else player, false)
+
+func relic_pulse(at: Vector2, local_only: bool) -> void:
+	emit_impact_ring(at, Color("76f1ff"), 100, 0.35, 5)
+	emit_impact_sparks(at, Color("ceaeff"), 24, 290)
+	play_sound(AUDIO_EPIC, -16.0)
+	if not local_only:
+		coop_emit_fx("rift", at)
+
+func tick_relic(delta: float) -> void:
+	var host_here := relic_actor_near(false)
+	var guest_here := relic_actor_near(true)
+	if not host_here or not guest_here:
+		relic_votes = [false, false]
+		if relic_stage == "duel":
+			relic_stage = "ready"
+	for i in range(2):
+		relic_cooldown[i] = maxf(0.0, relic_cooldown[i] - delta)
+	if relic_stage != "charging":
+		return
+	if not host_here and not guest_here:
+		relic_stage = "spent"
+		return
+	relic_clock -= delta * (int(host_here) + int(guest_here))
+	if relic_clock <= 0.0:
+		relic_stage = "charged"
+		relic_shockwave(RELIC.SITE, 30.0, RELIC.RADIUS + 60)
+
+func relic_shockwave(origin: Vector2, damage: float, radius: float) -> void:
+	relic_pulse(origin, false)
+	for enemy in enemies:
+		var at: Vector2 = enemy["pos"]
+		if at.distance_to(origin) <= radius:
+			deal_enemy_damage(enemy, damage, at, 0)
+
+func draw_relic_site() -> void:
+	var col := Color("9beaff") if relic_stage != "duel" else Color("ff97d8")
+	draw_arc(RELIC.SITE, RELIC.RADIUS, 0, TAU, 64, col.darkened(0.3), 2)
+	var hint := "月晶　[U] 20G回収　[,] 敵を呼び60Gに増幅"
+	if relic_stage == "charging":
+		hint = "残り%d秒　円内パリィで衝撃波！ 無人で消失" % ceili(relic_clock)
+	elif relic_stage == "charged":
+		hint = "[U] 60G回収 → 脱出で確保"
+	elif relic_stage == "duel":
+		hint = "決闘 %d - %d　相手を狙い[U]　3本先取で60G" % relic_score
+	elif relic_stage == "spent":
+		hint = "月晶消失"
+	elif coop.is_guest() or (coop.is_host() and coop.peer_id > 1):
+		hint += "　[.] 決闘に投票 %d/2" % (int(relic_votes[0]) + int(relic_votes[1]))
+	draw_string(ui_font, RELIC.SITE + Vector2(-300, 44), hint, HORIZONTAL_ALIGNMENT_CENTER, 600, 16, col)
+
 func draw_expedition_sites() -> void:
 	if not expedition_active:
 		return
+	draw_relic_site()
 	var hatch_pos: Vector2 = EXTRACTION_RULES.HATCH_POSITION
 	draw_circle(hatch_pos, EXTRACTION_RULES.EXTRACTION_RADIUS, Color("77e4b5", 0.06))
 	draw_arc(hatch_pos, EXTRACTION_RULES.EXTRACTION_RADIUS, 0.0, TAU, 48, Color("7ce5aa", 0.50), 2.0)
@@ -6710,6 +6849,9 @@ func update_hud() -> void:
 	companion_xp_text.text = "ミントXP %d/%d  |  %s" % [companion_xp, companion_xp_needed, companion_mode]
 	if expedition_active:
 		phase_label.text = "探索 %d分 | 箱%d/%d | 素材%d/%d | %s" % [int(expedition_elapsed / 60.0), count_open_crates(), search_crates.size(), EXTRACTION_RULES.cargo_count(carried_materials), EXTRACTION_RULES.CARGO_CAPACITY, "静音移動" if expedition_quiet_move else "通常移動"]
+		if relic_stage != "spent":
+			var bearing := RELIC.SITE - player
+			phase_label.text += " | 月晶 %s%d" % [["→","↘","↓","↙","←","↖","↑","↗"][posmod(roundi(bearing.angle() / (PI / 4.0)), 8)], roundi(bearing.length())]
 		if expedition_noise_clock > 0.0:
 			phase_label.text += " | 警戒！"
 	elif phase == "hub":
